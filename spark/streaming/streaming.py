@@ -1,117 +1,123 @@
-from pyspark.sql.functions import current_date, datediff, to_date
-from pyspark.sql.types import IntegerType
+"""
+streaming.py - Job Spark Streaming principal
+Lit depuis Kafka, applique le modèle ML, écrit dans HBase
+"""
+
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, udf
+from pyspark.sql.types import DoubleType
 from pyspark.ml import PipelineModel
 from pyspark.ml.classification import RandomForestClassificationModel
-from pyspark.streaming import StreamingContext
-from pyspark.streaming.kafka import KafkaUtils, TopicAndPartition
+import logging
 import os
-import time
+
+# Logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Configs
+from config import SparkConfig, KafkaConfig
+from hbase_writer import write_to_hbase
+from kafka_source import get_kafka_source, parse_kafka_messages
 
 
+# ======================================================
+# Spark Session
+# ======================================================
+def create_spark_session():
+    spark = SparkSession.builder \
+        .appName(SparkConfig.appName) \
+        .master(SparkConfig.masterUrl) \
+        .config(
+            "spark.jars.packages",
+            "org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.0"
+        ) \
+        .config(
+            "spark.sql.streaming.checkpointLocation",
+            SparkConfig.checkpointLocation
+        ) \
+        .getOrCreate()
+
+    spark.sparkContext.setLogLevel("WARN")
+    return spark
 
 
-customer_df = spark.read \
-    .format("org.apache.spark.sql.HBase") \
-    .options(table="customer", keyspace=HBaseConfig.keyspace) \
-    .load()
-
-customer_age_df = customer_df.withColumn(
-    "age",
-    (datediff(current_date(), to_date(customer_df["dob"])) / 365).cast(IntegerType())
-).cache()
-
-
-
-
-preprocessing_model = PipelineModel.load(SparkConfig.preprocessingModelPath)
-random_forest_model = RandomForestClassificationModel.load(SparkConfig.modelPath)
+# ======================================================
+# Load ML Models
+# ======================================================
+def load_ml_models():
+    try:
+        preprocessing = PipelineModel.load(SparkConfig.preprocessingModelPath)
+        model = RandomForestClassificationModel.load(SparkConfig.modelPath)
+        logger.info("✅ ML models loaded")
+        return preprocessing, model
+    except Exception as e:
+        logger.warning("⚠️ ML models not found, fallback to rules")
+        return None, None
 
 
-def read_offset():
-    return spark.read \
-        .format("org.apache.spark.sql.HBase") \
-        .options(table=HBaseConfig.kafkaOffsetTable, keyspace=HBaseConfig.keyspace) \
-        .load() \
-        .filter(f"topic = '{KafkaConfig.kafkaParams['topic']}'") \
-        .collect()
-        
-stored_offsets = read_offset()
+# ======================================================
+# Rule-based fallback
+# ======================================================
+def rule_based_detection(df):
+    def fraud_score(amount):
+        if amount > 10000:
+            return 0.9
+        elif amount > 5000:
+            return 0.7
+        elif amount > 2000:
+            return 0.4
+        return 0.1
+
+    fraud_udf = udf(fraud_score, DoubleType())
+
+    df = df.withColumn("fraud_prob", fraud_udf(col("amount")))
+    df = df.withColumn("is_fraud", (col("fraud_prob") >= 0.5).cast("int"))
+
+    return df
 
 
+# ======================================================
+# Main Streaming Job
+# ======================================================
+def main():
+    spark = create_spark_session()
+
+    preprocessing_model, rf_model = load_ml_models()
+
+    # Kafka Source
+    kafka_df = get_kafka_source(spark, KafkaConfig.kafka_params)
+
+    # Parse JSON
+    transactions_df = parse_kafka_messages(kafka_df)
+
+    # ==================================================
+    # Apply Fraud Detection
+    # ==================================================
+    if preprocessing_model and rf_model:
+        logger.info("🧠 Using ML-based fraud detection")
+
+        processed_df = preprocessing_model.transform(transactions_df)
+        prediction_df = rf_model.transform(processed_df)
+
+        final_df = prediction_df \
+            .withColumnRenamed("probability", "fraud_prob") \
+            .withColumn("is_fraud", col("prediction").cast("int"))
+
+    else:
+        logger.info("🛑 Using rule-based fraud detection")
+        final_df = rule_based_detection(transactions_df)
+
+    # ==================================================
+    # Write to HBase
+    # ==================================================
+    query = final_df.writeStream \
+        .foreachBatch(lambda df, _: write_to_hbase(df)) \
+        .outputMode("update") \
+        .start()
+
+    query.awaitTermination()
 
 
-ssc = StreamingContext(spark.sparkContext, SparkConfig.batchInterval)
-
-if not stored_offsets:
-    kafka_stream = KafkaUtils.createDirectStream(
-        ssc, [KafkaConfig.kafkaParams["topic"]],
-        KafkaConfig.kafkaParams
-    )
-else:
-    from_offsets = {
-        TopicAndPartition(KafkaConfig.kafkaParams["topic"], row['partition']): row['offset']
-        for row in stored_offsets
-    }
-    kafka_stream = KafkaUtils.createDirectStream(
-        ssc, [KafkaConfig.kafkaParams["topic"]],
-        KafkaConfig.kafkaParams,
-        fromOffsets=from_offsets
-    )
-
-
-def process_rdd(rdd):
-    if not rdd.isEmpty():
-        df = spark.read.json(rdd.map(lambda x: x[1]))  # assuming JSON format
-        processed_df = preprocessing_model.transform(df)
-        prediction_df = random_forest_model.transform(processed_df) \
-            .withColumnRenamed("prediction", "is_fraud")
-        save_predictions(prediction_df)
-        save_offset(rdd)
-
-kafka_stream.foreachRDD(process_rdd)
-
-
-from HBase.cluster import Cluster
-
-cluster = Cluster()
-session = cluster.connect(HBaseConfig.keyspace)
-
-prep_fraud = session.prepare(CreditcardTransactionRepository.cqlTransactionPrepare(
-    HBaseConfig.keyspace, fraudTable))
-prep_nonfraud = session.prepare(CreditcardTransactionRepository.cqlTransactionPrepare(
-    HBaseConfig.keyspace, nonFraudTable))
-
-def save_predictions(df):
-    for row in df.collect():
-        if row['is_fraud'] == 1.0:
-            session.execute(prep_fraud.bind(row.asDict()))
-        elif row['is_fraud'] == 0.0:
-            session.execute(prep_nonfraud.bind(row.asDict()))
-
-
-
-prep_offset = session.prepare(
-    KafkaOffsetRepository.cqlOffsetPrepare(HBaseConfig.keyspace, HBaseConfig.kafkaOffsetTable))
-
-def save_offset(rdd):
-    offset_map = {}
-    for record in rdd.collect():
-        partition = record[0].partition
-        offset = record[0].offset
-        offset_map[partition] = max(offset_map.get(partition, 0), offset)
-
-    for partition, offset in offset_map.items():
-        session.execute(prep_offset.bind([KafkaConfig.kafkaParams['topic'], partition, offset]))
-
-
-def handle_graceful_shutdown(check_interval_millis, ssc, spark):
-    while True:
-        stopped = ssc.awaitTerminationOrTimeout(check_interval_millis / 1000)
-        if stopped:
-            print("Streaming context stopped. Exiting...")
-            break
-        if os.path.exists("/tmp/shutdownmarker"):
-            print("Shutdown marker found. Stopping streaming context.")
-            ssc.stop(stopSparkContext=True, stopGracefully=True)
-            spark.stop()
-            break
+if __name__ == "__main__":
+    main()

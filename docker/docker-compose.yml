@@ -1,4 +1,4 @@
-version: '3.8'
+
 
 networks:
   fraud-detection-net:
@@ -6,99 +6,121 @@ networks:
 
 services:
   zookeeper:
-    image: wurstmeister/zookeeper:3.4.6
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
     ports:
       - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_SYNC_LIMIT: 2
+      ZOOKEEPER_INIT_LIMIT: 5
     networks:
       - fraud-detection-net
+    healthcheck:
+      test: ["CMD", "echo", "ruok", "|", "nc", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   kafka:
-    build: ./kafka
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
     ports:
       - "9092:9092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_healthy
     networks:
       - fraud-detection-net
-
-  hdfs-namenode:
-    build:
-      context: ./hdfs
-      dockerfile: Dockerfile.namenode
-    environment:
-      - CLUSTER_NAME=fraud-detection
-    ports:
-      - "9870:9870"  # HDFS Namenode Web UI
     volumes:
-      - hdfs_namenode:/hadoop/dfs/name
-    networks:
-      - fraud-detection-net
+      - ../scripts:/scripts
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/9092"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
-  hdfs-datanode:
-    build:
-      context: ./hdfs
-      dockerfile: Dockerfile.datanode
-    environment:
-      - CLUSTER_NAME=fraud-detection
+  # Data Processing - Spark
+  spark-master:
+    image: apache/spark:3.4.0
+    container_name: spark-master
     ports:
-      - "9864:9864"  # HDFS Datanode Web UI
+      - "7077:7077"
+      - "8080:8080"
+      - "4040:4040"
     volumes:
-      - hdfs_datanode:/hadoop/dfs/data
-    depends_on:
-      - hdfs-namenode
+      - ../spark:/opt/spark-apps
+      - ../data:/data
+      - ../models:/models
     networks:
       - fraud-detection-net
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
 
-  spark:
-    build: ./spark
-    ports:
-      - "4040:4040"  # Spark UI
-      - "7077:7077"  # Spark Master
+  spark-worker:
+    image: apache/spark:3.4.0
+    container_name: spark-worker
     environment:
-      - SPARK_MODE=master
-    depends_on:
-      - kafka
-      - hdfs-namenode
-    networks:
-      - fraud-detection-net
-
-  nifi:
-    build: ./nifi
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_WORKER_MEMORY: 2G
+      SPARK_WORKER_CORES: 2
     ports:
-      - "8080:8080"  # NiFi Web UI
+      - "8081:8081"
     depends_on:
-      - hdfs-namenode
-      - hbase
+      - spark-master
+    volumes:
+      - ../spark:/opt/spark-apps
+      - ../data:/data
+      - ../models:/models
     networks:
       - fraud-detection-net
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
 
+  # NoSQL Database - HBase
   hbase:
-    build: ./hbase
+    image: harisekhon/hbase:latest
+    container_name: hbase
     ports:
-      - "16010:16010"  # HBase Master UI
+      - "16010:16010"  # Master UI
+      - "16030:16030"  # RegionServer UI
       - "9090:9090"    # REST API
+      - "9095:9095"    # Thrift API
     environment:
       - HBASE_MANAGES_ZK=true
+    volumes:
+      - hbase_data:/hbase
+      - ../hbase:/opt/hbase-scripts
     networks:
       - fraud-detection-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:16010"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
-  atm-simulator:
-    image: python:3.9
-    working_dir: /app
+  # Kafka Producer - ATM Simulator
+  kafka-producer:
+    image: python:3.9-slim
+    container_name: kafka-producer
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: creditcardTransaction
+      KAFKA_GROUP_ID: fraud-detection-group
     volumes:
-      - ./atm-simulator:/app
-    command: ["python", "atm_producer.py"]
-    depends_on:
-      - kafka
+      - ../kafka:/app
+      - ../bronze_data:/bronze_data
+    working_dir: /app
+    command: bash -c "pip install kafka-python && python kafka_source.py"
     networks:
       - fraud-detection-net
 
 volumes:
-  hdfs_namenode:
-  hdfs_datanode:
+  hbase_data:

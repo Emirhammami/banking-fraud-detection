@@ -1,0 +1,603 @@
+----- docker/docker-compose.yml -----
+networks:
+  fraud-detection-net:
+    driver: bridge
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_SYNC_LIMIT: 2
+      ZOOKEEPER_INIT_LIMIT: 5
+    networks:
+      - fraud-detection-net
+    healthcheck:
+      test: ["CMD", "echo", "ruok", "|", "nc", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    networks:
+      - fraud-detection-net
+      
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/9092"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Data Processing - Spark
+  spark-master:
+    image: apache/spark:3.4.0
+    container_name: spark-master
+    ports:
+      - "7077:7077"
+      - "8080:8080"
+      - "4040:4040"
+    volumes:
+      - ../spark:/opt/spark-apps
+      - ../data:/data
+    networks:
+      - fraud-detection-net
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+
+  spark-worker:
+    image: apache/spark:3.4.0
+    container_name: spark-worker
+    environment:
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_WORKER_MEMORY: 2G
+      SPARK_WORKER_CORES: 2
+    ports:
+      - "8081:8081"
+    depends_on:
+      - spark-master
+    volumes:
+      - ../spark:/opt/spark-apps
+      - ../data:/data
+    networks:
+      - fraud-detection-net
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+
+  # NoSQL Database - HBase
+  hbase:
+    image: harisekhon/hbase:latest
+    container_name: hbase
+    ports:
+      - "16010:16010"  # Master UI
+      - "16030:16030"  # RegionServer UI
+      - "9090:9090"    # REST API
+      - "9095:9095"    # Thrift API
+    environment:
+      - HBASE_MANAGES_ZK=true
+    volumes:
+      - hbase_data:/hbase
+      - ../hbase:/opt/hbase-scripts
+    networks:
+      - fraud-detection-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:16010"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Data Integration - Apache NiFi
+  nifi:
+    image: apache/nifi:1.17.0
+    container_name: nifi
+    ports:
+      - "8181:8080"  # NiFi UI
+      - "8443:8443"  # HTTPS
+    environment:
+      - SINGLE_USER_CREDENTIALS_USERNAME=admin
+      - SINGLE_USER_CREDENTIALS_PASSWORD=ctsBtRBKHRAx69EqUAC2Mw==
+      - NIFI_JVM_HEAP_INIT=512m
+      - NIFI_JVM_HEAP_MAX=1024m
+    volumes:
+      - nifi_data:/opt/nifi/nifi-current/state
+      - nifi_logs:/opt/nifi/nifi-current/logs
+      - ../nifi:/opt/nifi-scripts
+    depends_on:
+      - hbase
+    networks:
+      - fraud-detection-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/nifi"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Workflow Orchestration - Apache Airflow
+  airflow-webserver:
+    image: apache/airflow:2.6.3-python3.9
+    container_name: airflow-webserver
+    environment:
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: supersecret
+    ports:
+      - "8000:8080"
+    volumes:
+      - ../Airflow:/opt/airflow/dags
+      - airflow_logs:/opt/airflow/logs
+    depends_on:
+      - kafka
+    networks:
+      - fraud-detection-net
+    command: bash -c "airflow db init && airflow webserver"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Kafka Producer - ATM Simulator
+  kafka-producer:
+    image: python:3.9-slim
+    container_name: kafka-producer
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: creditcardTransaction
+      KAFKA_GROUP_ID: fraud-detection-group
+    volumes:
+      - ../Kafka:/app
+      - ../data:/data
+    working_dir: /app
+    command: bash -c "pip install kafka-python && python kafka_source.py"
+    networks:
+      - fraud-detection-net
+
+volumes:
+  hbase_data:
+  nifi_data:
+  nifi_logs:
+  airflow_logs:
+
+----- hbase/DDL.sh -----
+# Create fraud_transaction table
+create 'fraud_transaction', 'info'
+
+# Create non_fraud_transaction table
+create 'non_fraud_transaction', 'info'
+
+# Create kafka_offset table
+create 'kafka_offset', 'info'
+
+# Create customer table
+create 'customer', 'info'
+
+----- Kafka/kafka_source.py -----
+from kafka import KafkaProducer
+import json
+import time
+import random
+
+producer = KafkaProducer(
+    bootstrap_servers="kafka:9092",
+    value_serializer=lambda v: json.dumps(v).encode("utf-8")
+)
+
+while True:
+    transaction = {
+        "customer_id": random.randint(1, 1000),
+        "amount": round(random.uniform(10, 2000), 2),
+        "atm_id": random.randint(1, 50),
+        "timestamp": int(time.time())
+    }
+
+    producer.send("creditcardTransaction", transaction)
+    print("Sent:", transaction)
+    time.sleep(2)
+
+----- Kafka/kafka_producer.py -----
+import csv
+import json
+import time
+from kafka import KafkaProducer
+
+producer = KafkaProducer(
+    bootstrap_servers="kafka:9092",
+    value_serializer=lambda v: json.dumps(v).encode("utf-8")
+)
+
+CSV_PATH = "../data/bronze_data/transactions.csv"
+
+with open(CSV_PATH, newline="") as csvfile:
+    reader = csv.DictReader(csvfile)
+    for row in reader:
+        producer.send("creditcardTransaction", row)
+        print("Sent:", row)
+        time.sleep(1)  # simulate real ATM delay
+
+producer.flush()
+
+----- Kafka/kafka_config.py -----
+import logging
+from config import Config
+
+
+class KafkaConfig:
+    logger = logging.getLogger(__name__)
+    kafka_params = {}
+
+    @classmethod
+    def load(cls):
+        """Load Kafka settings from Config"""
+        cls.logger.info("Loading Kafka Settings")
+
+        # Ensure application config is loaded
+        Config.load()
+
+        cls.kafka_params["topic"] = Config.get("config.kafka.topic")
+        cls.kafka_params["enable.auto.commit"] = Config.get(
+            "config.kafka.enable.auto.commit"
+        )
+        cls.kafka_params["group.id"] = Config.get("config.kafka.group.id")
+        cls.kafka_params["bootstrap.servers"] = Config.get(
+            "config.kafka.bootstrap.servers"
+        )
+        cls.kafka_params["auto.offset.reset"] = Config.get(
+            "config.kafka.auto.offset.reset"
+        )
+
+    @classmethod
+    def default_setting(cls):
+        """Fallback defaults (local / non-docker execution)"""
+        cls.kafka_params = {
+            "topic": "creditcardTransaction",
+            "enable.auto.commit": "false",
+            "group.id": "RealTime-Creditcard-FraudDetection",
+            "bootstrap.servers": "localhost:9092",
+            "auto.offset.reset": "earliest",
+        }
+
+----- Kafka/config.py -----
+import os
+import logging
+
+
+class Config:
+    """
+    Simple configuration loader inspired by Scala application.conf.
+    Values are read from environment variables.
+    """
+
+    logger = logging.getLogger(__name__)
+
+    # Internal dictionary acting like application.conf
+    application_conf = {}
+
+    @classmethod
+    def load(cls):
+        """
+        Load configuration from environment variables.
+        """
+        cls.logger.info("Loading application configuration")
+
+        cls.application_conf = {
+            # Kafka configuration
+            "config.kafka.topic": os.getenv("KAFKA_TOPIC", "creditcardTransaction"),
+            "config.kafka.enable.auto.commit": os.getenv("KAFKA_ENABLE_AUTO_COMMIT", "false"),
+            "config.kafka.group.id": os.getenv("KAFKA_GROUP_ID", "RealTime-Creditcard-FraudDetection"),
+            "config.kafka.bootstrap.servers": os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092"),
+            "config.kafka.auto.offset.reset": os.getenv("KAFKA_AUTO_OFFSET_RESET", "earliest"),
+        }
+
+        cls.logger.info("Configuration loaded successfully")
+
+    @classmethod
+    def get(cls, key: str, default=None):
+        """
+        Safe getter for configuration values.
+        """
+        return cls.application_conf.get(key, default)
+
+class HBaseConfig:
+    host = "hbase"
+    port = 9090
+    keyspace = "default"  # HBase keyspace/namespace
+    transactionTable = "transaction"       # Bronze
+    fraudTable = "fraud_transaction"       # Silver
+    nonFraudTable = "non_fraud_transaction"  # Silver
+    kafkaOffsetTable = "kafka_offsets"
+
+class KafkaConfig:
+    kafka_params = {
+        "topic": "creditcardTransaction"
+    }
+
+----- spark/streaming/streaming.py -----
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import current_date, datediff, to_date, col
+from pyspark.sql.types import IntegerType
+from pyspark.ml import PipelineModel
+from pyspark.ml.classification import RandomForestClassificationModel
+from pyspark.streaming import StreamingContext
+from pyspark.streaming.kafka import KafkaUtils, TopicAndPartition
+
+import os
+import json
+from kafka import KafkaProducer
+
+from config import HBaseConfig, KafkaConfig, SparkConfig
+from hbase_writer import write_to_hbase
+
+# ----------------------------
+# Spark Session
+# ----------------------------
+spark = SparkSession.builder.appName("FraudDetectionStreaming").getOrCreate()
+
+# HBase writes will be handled by `write_to_hbase` helper.
+
+# ----------------------------
+# Load models
+# ----------------------------
+# ----------------------------
+# Load models
+# ----------------------------
+preprocessing_model = PipelineModel.load(SparkConfig.preprocessingModelPath)
+random_forest_model = RandomForestClassificationModel.load(SparkConfig.modelPath)
+
+# ----------------------------
+# Kafka offsets
+# ----------------------------
+# Offset persistence is optional for this simplified pipeline; skip reading offsets.
+stored_offsets = []
+
+# ----------------------------
+# Spark Streaming Context
+# ----------------------------
+ssc = StreamingContext(spark.sparkContext, SparkConfig.batchInterval)
+
+if not stored_offsets:
+    kafka_stream = KafkaUtils.createDirectStream(
+        ssc, [KafkaConfig.kafka_params["topic"]], KafkaConfig.kafka_params)
+else:
+    from_offsets = {
+        TopicAndPartition(KafkaConfig.kafka_params["topic"], row['partition']): row['offset']
+        for row in stored_offsets
+    }
+    kafka_stream = KafkaUtils.createDirectStream(
+        ssc, [KafkaConfig.kafka_params["topic"]], KafkaConfig.kafka_params, fromOffsets=from_offsets
+    )
+
+# ----------------------------
+# Process RDDs
+# ----------------------------
+def save_predictions(df, kafka_topic=None):
+    # Persist results to HBase (silver) and optionally publish to a Kafka topic
+    write_to_hbase(df)
+
+    if kafka_topic:
+        producer = KafkaProducer(bootstrap_servers=os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'kafka:9092'),
+                                  value_serializer=lambda v: json.dumps(v).encode('utf-8'))
+        for row in df.collect():
+            producer.send(kafka_topic, row.asDict())
+        producer.flush()
+
+def save_offset(rdd):
+    # No-op for now; implement offset persistence if needed
+    return
+
+def process_rdd(rdd):
+    if not rdd.isEmpty():
+        df = spark.read.json(rdd.map(lambda x: x[1]))
+        processed_df = preprocessing_model.transform(df)
+        raw_pred = random_forest_model.transform(processed_df)
+
+        # extract probability for class 1
+        from pyspark.sql.functions import udf
+        from pyspark.sql.types import DoubleType
+
+        def prob_one(v):
+            try:
+                return float(v[1])
+            except Exception:
+                return 0.0
+
+        prob_udf = udf(prob_one, DoubleType())
+
+        prediction_df = raw_pred.withColumn("fraud_prob", prob_udf(col("probability")))
+        prediction_df = prediction_df.withColumn("is_fraud", (col("fraud_prob") >= 0.5).cast("double"))
+
+        # select the columns we want to persist
+        persist_df = prediction_df.select("transaction_id", "customer_id", "amount", "fraud_prob", "is_fraud")
+
+        # Save to HBase and publish to classified topic for dashboard
+        classified_topic = os.getenv('CLASSIFIED_TOPIC', 'classifiedTransactions')
+        save_predictions(persist_df, kafka_topic=classified_topic)
+        save_offset(rdd)
+
+kafka_stream.foreachRDD(process_rdd)
+
+# ----------------------------
+# Graceful Shutdown
+# ----------------------------
+def handle_graceful_shutdown(check_interval_millis=5000):
+    while True:
+        stopped = ssc.awaitTerminationOrTimeout(check_interval_millis / 1000)
+        if stopped or os.path.exists("/tmp/shutdownmarker"):
+            ssc.stop(stopSparkContext=True, stopGracefully=True)
+            spark.stop()
+            break
+
+ssc.start()
+handle_graceful_shutdown()
+
+----- spark/streaming/hbase_writer.py -----
+def write_to_hbase(df):
+    def write_partition(rows):
+        from happybase import Connection
+
+        connection = Connection(host="hbase")
+        table_fraud = connection.table("fraud_transaction")
+        table_nonfraud = connection.table("non_fraud_transaction")
+
+        for row in rows:
+            row_key = row.transaction_id.encode()
+
+            data = {
+                b"cf:customer_id": row.customer_id.encode(),
+                b"cf:amount": str(row.amount).encode(),
+                b"cf:is_fraud": str(int(row.is_fraud)).encode()
+            }
+
+            if row.is_fraud == 1.0:
+                table_fraud.put(row_key, data)
+            else:
+                table_nonfraud.put(row_key, data)
+
+        connection.close()
+
+    df.foreachPartition(write_partition)
+
+----- streamlit_dashboard/app.py -----
+# app.py
+import streamlit as st
+import pandas as pd
+import time
+from hbase_reader import read_fraud_stats
+from kafka_consumer import consume_latest_transactions
+
+st.set_page_config(page_title="Fraud Detection Dashboard", layout="wide")
+
+st.title("Real-Time Credit Card Fraud Detection Dashboard")
+
+# Containers
+kpi_container = st.container()
+trend_container = st.container()
+latest_container = st.container()
+
+# Main loop for real-time update
+REFRESH_INTERVAL = 5  # seconds
+
+while True:
+    # ------------------ HBase historical metrics ------------------
+    stats = read_fraud_stats()
+
+    # KPI Cards
+    with kpi_container:
+        st.subheader("Key Metrics")
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Total Transactions", stats["total_txn"])
+        col2.metric("Total Fraudulent Transactions", stats["total_fraud"])
+        col3.metric("Fraud Rate (%)", f"{stats['fraud_rate']:.2f}%")
+
+    # Fraud Trend Chart
+    with trend_container:
+        st.subheader("Daily Fraud Trend")
+        if not stats["daily_df"].empty:
+            st.line_chart(stats["daily_df"].set_index("date")[ ["total", "frauds"] ])
+
+    # ------------------ Kafka real-time transactions ------------------
+    with latest_container:
+        st.subheader("Latest Transactions (Real-Time)")
+        df_live = consume_latest_transactions(topic='classifiedTransactions')
+        if not df_live.empty:
+            if 'is_fraud' in df_live.columns:
+                def highlight_row(row):
+                    return ['background-color: salmon' if row.get('is_fraud') in (1, 1.0, '1', '1.0') else '' for _ in row]
+
+                styled = df_live.style.apply(highlight_row, axis=1)
+                st.write(styled)
+            else:
+                st.dataframe(df_live)
+
+    # Refresh
+    time.sleep(REFRESH_INTERVAL)
+
+----- streamlit_dashboard/kafka_consumer.py -----
+# kafka_consumer.py
+from kafka import KafkaConsumer
+import json
+import pandas as pd
+import os
+
+
+def consume_latest_transactions(topic='classifiedTransactions', bootstrap_servers=None, max_records=50):
+    if not bootstrap_servers:
+        bootstrap_servers = os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'kafka:9092')
+
+    consumer = KafkaConsumer(
+        topic,
+        bootstrap_servers=bootstrap_servers,
+        auto_offset_reset='latest',
+        enable_auto_commit=True,
+        value_deserializer=lambda m: json.loads(m.decode('utf-8'))
+    )
+
+    records = []
+    for i, message in enumerate(consumer):
+        records.append(message.value)
+        if i + 1 >= max_records:
+            break
+
+    consumer.close()
+    df = pd.DataFrame(records)
+    return df
+
+----- streamlit_dashboard/hbase_reader.py -----
+# hbase_reader.py
+from cassandra.cluster import Cluster
+import pandas as pd
+
+import config as HBaseConfig
+def get_cluster_session():
+    cluster = Cluster()  # Assumes HBase Thrift/Cassandra API available
+    session = cluster.connect(HBaseConfig.keyspace)
+    return session
+
+def read_fraud_stats():
+    """
+    Returns aggregated fraud metrics for the dashboard
+    """
+    session = get_cluster_session()
+
+    # Example: total transactions
+    total_txn_query = f"SELECT COUNT(*) FROM {HBaseConfig.fraudTable};"
+    total_fraud_query = f"SELECT COUNT(*) FROM {HBaseConfig.fraudTable} WHERE is_fraud=1;"
+
+    total_txn = session.execute(total_txn_query).one()[0]
+    total_fraud = session.execute(total_fraud_query).one()[0]
+
+    fraud_rate = (total_fraud / total_txn) * 100 if total_txn > 0 else 0
+
+    # Example: daily fraud trend
+    daily_query = f"""
+        SELECT transaction_date, COUNT(*) AS total, SUM(is_fraud) AS frauds
+        FROM {HBaseConfig.fraudTable}
+        GROUP BY transaction_date
+        ORDER BY transaction_date;
+    """
+    rows = session.execute(daily_query)
+    daily_df = pd.DataFrame(rows, columns=["date", "total", "frauds"])
+
+    return {
+        "total_txn": total_txn,
+        "total_fraud": total_fraud,
+        "fraud_rate": fraud_rate,
+        "daily_df": daily_df
+    }
