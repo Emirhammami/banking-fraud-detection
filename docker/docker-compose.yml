@@ -51,7 +51,7 @@ services:
 
   # Data Processing - Spark
   spark-master:
-    image: apache/spark:3.4.0
+    build: ./spark
     container_name: spark-master
     ports:
       - "7077:7077"
@@ -66,7 +66,7 @@ services:
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
 
   spark-worker:
-    image: apache/spark:3.4.0
+    build: ./spark
     container_name: spark-worker
     environment:
       SPARK_MASTER_URL: spark://spark-master:7077
@@ -113,14 +113,22 @@ services:
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       KAFKA_TOPIC: creditcardTransaction
-      KAFKA_GROUP_ID: fraud-detection-group
+      CSV_PATH: /bronze/transactions.csv
+      PRODUCER_DELAY: "0.5"
     volumes:
       - ../kafka:/app
-      - ../bronze_data:/bronze_data
+      - ../bronze:/bronze
     working_dir: /app
-    command: bash -c "pip install kafka-python && python kafka_source.py"
+    command: >
+      bash -c "
+      pip install kafka-python pandas &&
+      python kafka_producer.py
+      "
+    depends_on:
+      kafka:
+        condition: service_healthy
     networks:
       - fraud-detection-net
-
+    restart: on-failure
 volumes:
   hbase_data:

@@ -1,0 +1,20 @@
+FROM apache/spark:3.4.0
+
+USER root
+
+# Upgrade pip first
+RUN python3 -m pip install --upgrade pip setuptools wheel
+
+# Install dependencies with longer timeout and retries
+RUN pip install \
+    --no-cache-dir \
+    --default-timeout=100 \
+    --retries 5 \
+    happybase \
+    thrift \
+    numpy \
+    pandas \
+    scikit-learn \
+    kafka-python
+
+USER spark
